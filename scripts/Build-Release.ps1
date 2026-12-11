@@ -1,19 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
-    构建绿色版（portable）与 MSIX 两种发布产物，并输出校验清单。
+    构建 ITHome WinUI v3 绿色便携版、单文件安装版与 MSIX 发布产物，并输出校验清单。
 
 .DESCRIPTION
     公开门面仓的编排入口。源码由调用方（workflow 或本地）检出到 -SourceRoot，
     本脚本不持有源码。详见 Build-ReleaseArtifacts.ps1。
-
-.EXAMPLE
-    # 本地验证（-SourceRoot 指向源码检出目录）
-    pwsh scripts/Build-Release.ps1 -SourceRoot ".\src" -Platforms x64 -SkipMsix
-
-.EXAMPLE
-    # 只出 MSIX，用自签证书签名
-    pwsh scripts/Build-Release.ps1 -SourceRoot ./src -Platforms x64 -SkipPortable `
-        -CertificatePath ./devcert.pfx -CertificatePassword password
 #>
 [CmdletBinding()]
 param(
@@ -25,6 +16,8 @@ param(
     [string]$CertificatePassword = "",
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$SkipPortable,
+    [switch]$SkipSetup,
+    [switch]$RequireSetup,
     [switch]$SkipMsix
 )
 
@@ -36,8 +29,6 @@ if (-not (Test-Path -LiteralPath $builder)) {
     throw "Build-ReleaseArtifacts.ps1 not found next to this script: $builder"
 }
 
-# PowerShell 会把 "-Platforms x64,ARM64" 当作单个字符串绑定到 [string[]]，
-# 不会按逗号拆分。这里统一展开，兼容数组、逗号串与 "x64, ARM64" 三种写法。
 $Platforms = @(
     $Platforms |
         ForEach-Object { $_ -split "," } |
@@ -71,6 +62,8 @@ foreach ($platform in $Platforms) {
         Version    = $Version
     }
     if ($SkipPortable) { $invokeArgs.SkipPortable = $true }
+    if ($SkipSetup) { $invokeArgs.SkipSetup = $true }
+    if ($RequireSetup) { $invokeArgs.RequireSetup = $true }
     if ($SkipMsix) { $invokeArgs.SkipMsix = $true }
     if (-not [string]::IsNullOrWhiteSpace($CertificatePath)) {
         $invokeArgs.CertificatePath = $CertificatePath
@@ -88,13 +81,12 @@ foreach ($platform in $Platforms) {
     }
 }
 
-# SHA256SUMS：随 Release 一起发布，供用户校验下载完整性
 Write-Host ""
 $checksumLines = @()
 foreach ($platform in $Platforms) {
     $platformOutput = Join-Path $OutputDir $platform
     Get-ChildItem -LiteralPath $platformOutput -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike "release-summary.json" } |
+        Where-Object { $_.Name -notlike "release-summary.json" -and $_.Extension -ne ".log" } |
         Sort-Object Name |
         ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

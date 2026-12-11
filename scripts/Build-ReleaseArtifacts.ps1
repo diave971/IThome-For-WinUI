@@ -1,27 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
-    从私有源码树构建 ITHome WinUI 的发布产物（绿色版 zip + MSIX）。
+    从私有源码树构建 ITHome WinUI v3（Native AOT + Rust Core）的单架构发布产物
+    （绿色便携版 zip + 单文件安装版 setup.exe + MSIX 应用包）。
 
 .DESCRIPTION
-    本脚本属于「公开门面仓」的编排层，不进入源码仓。源码由 workflow 从私有仓
-    只读检出后，通过 -SourceRoot 指向其本地路径。
-
-    两个已知的 publish 管线缺口由本脚本在编排层补齐（不改源码仓）：
-      1. dotnet publish 只拷贝带显式 CopyToOutputDirectory 元数据的 Content，
-         导致 Assets\{ArticleGrade,Emotion,Nav,Quan} 缺失（表情、导航图标、
-         圈子图标运行时读不到）。
-      2. 非打包自举依赖的 ITHomeWinUI.exe.manifest 由 Build 后置 Target 写到
-         $(OutDir)，publish 的 OutDir 不指向 publish 目录，故产物中缺失。
-
-.PARAMETER SourceRoot
-    私有源码检出根目录（应包含 ITHome_For_WinUI/ITHomeWinUI/ITHomeWinUI.csproj）。
-
-.PARAMETER OutputDir
-    产物与暂存目录。默认 <当前目录>/release-output。
-
-.PARAMETER CertificatePath
-    PFX 证书路径。提供则对 MSIX 签名；缺省则产出未签名 MSIX。
-    证书 Subject 必须与 Package.appxmanifest 的 Identity/@Publisher 完全一致。
+    本脚本属于「公开门面仓」的编排层，不持有应用源码。源码由 workflow 或调用方
+    通过 -SourceRoot 指向本地只读检出目录（应包含 src/ITHome.App/ITHome.App.csproj）。
 #>
 [CmdletBinding()]
 param(
@@ -35,6 +19,7 @@ param(
     [string]$TimestampUrl = "",
     [switch]$SkipPortable,
     [switch]$SkipSetup,
+    [switch]$RequireSetup,
     [switch]$SkipMsix
 )
 
@@ -52,27 +37,33 @@ function Resolve-FullPath {
     return [System.IO.Path]::GetFullPath((Join-Path $Base $Path))
 }
 
-# 从 NuGet 缓存 / Windows Kits 定位 signtool.exe，避免依赖 PATH。
+# 按宿主机架构优先定位 signtool.exe（兼容 x64 与原生 ARM64 runner），避免依赖 PATH。
 function Find-SignTool {
+    $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    $archOrder = if ($hostArch -eq "arm64") { @("arm64", "x64") } else { @("x64", "arm64") }
     $candidates = @()
 
     $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages\microsoft.windows.sdk.buildtools"
     if (Test-Path -LiteralPath $nugetRoot) {
-        $candidates += Get-ChildItem -LiteralPath $nugetRoot -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName "bin" } |
-            Where-Object { Test-Path -LiteralPath $_ } |
-            ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue } |
-            ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" }
+        foreach ($arch in $archOrder) {
+            $candidates += Get-ChildItem -LiteralPath $nugetRoot -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { Join-Path $_.FullName "bin" } |
+                Where-Object { Test-Path -LiteralPath $_ } |
+                ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue } |
+                ForEach-Object { Join-Path $_.FullName "$arch\signtool.exe" }
+        }
     }
 
     $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
     if (Test-Path -LiteralPath $kitsRoot) {
-        $candidates += Get-ChildItem -LiteralPath $kitsRoot -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" }
+        foreach ($arch in $archOrder) {
+            $candidates += Get-ChildItem -LiteralPath $kitsRoot -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { Join-Path $_.FullName "$arch\signtool.exe" }
+        }
     }
 
-    $found = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object -Unique
-    if (-not $found) { return $null }
+    $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+    if ($found.Count -eq 0) { return $null }
     return $found[-1]
 }
 
@@ -93,38 +84,89 @@ function Find-InnoSetupCompiler {
     return $null
 }
 
-# 把源码树的 Assets 逐文件补齐到 publish 产物中缺失的位置。
-function Restore-PublishAssets {
+# 校验 PE Debug Directory Type 20 (EX_DLLCHARACTERISTICS) 的 CET 兼容位已清零（Win10 兼容守卫）
+function Assert-PeCetCompatDisabled {
+    param([Parameter(Mandatory)][string]$ExePath)
+
+    $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+    $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+    $numSections = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+    $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+    $optOff = $peOff + 24
+    $magic = [BitConverter]::ToUInt16($bytes, $optOff)
+    $ddBase = if ($magic -eq 0x20b) { $optOff + 112 } else { $optOff + 96 }
+    $debugRva = [BitConverter]::ToUInt32($bytes, $ddBase + 6 * 8)
+    $debugSize = [BitConverter]::ToUInt32($bytes, $ddBase + 6 * 8 + 4)
+    $secOff = $optOff + $optSize
+
+    if ($debugRva -eq 0 -or $debugSize -eq 0) { return }
+
+    $dOff = -1
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $s = $secOff + $i * 40
+        $vsize = [BitConverter]::ToUInt32($bytes, $s + 8)
+        $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+        $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+        $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+        $span = [Math]::Max($vsize, $rawSize)
+        if ($debugRva -ge $va -and $debugRva -lt ($va + $span)) {
+            $dOff = $rawPtr + ($debugRva - $va)
+            break
+        }
+    }
+    if ($dOff -lt 0) { return }
+
+    $cnt = [int]($debugSize / 28)
+    for ($i = 0; $i -lt $cnt; $i++) {
+        $eOff = $dOff + $i * 28
+        $type = [BitConverter]::ToUInt32($bytes, $eOff + 12)
+        if ($type -eq 20) {
+            $ptrRaw = [BitConverter]::ToUInt32($bytes, $eOff + 24)
+            $flags = [BitConverter]::ToUInt32($bytes, $ptrRaw)
+            if (($flags -band 1) -ne 0) {
+                throw "CET compatibility bit is unexpectedly enabled on $ExePath (flags=0x$($flags.ToString('X')))"
+            }
+        }
+    }
+}
+
+# 运行 dotnet 命令并硬断言 0 条 IL2*/IL3* Native AOT / 裁剪警告
+function Invoke-DotnetPublishChecked {
     param(
-        [Parameter(Mandatory)][string]$SourceAssets,
-        [Parameter(Mandatory)][string]$TargetRoot
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$StageName
     )
 
-    if (-not (Test-Path -LiteralPath $SourceAssets)) {
-        throw "Source Assets directory not found: $SourceAssets"
+    if (Test-Path -LiteralPath $LogPath) {
+        Remove-Item -LiteralPath $LogPath -Force
     }
 
-    $targetAssets = Join-Path $TargetRoot "Assets"
-    $copied = 0
-    Get-ChildItem -LiteralPath $SourceAssets -Recurse -File | ForEach-Object {
-        $relative = $_.FullName.Substring($SourceAssets.Length).TrimStart('\')
-        $destination = Join-Path $targetAssets $relative
-        $destinationDir = Split-Path -Parent $destination
-        if (-not (Test-Path -LiteralPath $destinationDir)) {
-            New-Item -ItemType Directory -Force -Path $destinationDir | Out-Null
-        }
-        Copy-Item -LiteralPath $_.FullName -Destination $destination -Force
-        $copied++
+    $prevNativePref = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & dotnet @Arguments 2>&1 | Tee-Object -FilePath $LogPath
+        $exitCode = $LASTEXITCODE
     }
-    return $copied
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $prevNativePref
+    }
+
+    if ($exitCode -ne 0) {
+        throw "dotnet publish ($StageName) failed with exit code $exitCode"
+    }
+
+    $ilWarnings = @(Select-String -Path $LogPath -Pattern 'warning IL[23]\d+' -ErrorAction SilentlyContinue)
+    if ($ilWarnings.Count -gt 0) {
+        $sample = ($ilWarnings | Select-Object -First 10 | ForEach-Object { $_.Line }) -join "`n"
+        throw "Native AOT / trimming gate failed in $StageName ($($ilWarnings.Count) IL2*/IL3* warnings):`n$sample"
+    }
+    Write-Host "    AOT/trimming gate passed: 0 IL2*/IL3* warnings"
 }
 
 # ---------------------------------------------------------------------------
 # 路径与版本解析
 # ---------------------------------------------------------------------------
-
-$scriptRoot = $PSScriptRoot
-$repoRoot = Split-Path -Parent $scriptRoot
 
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
     throw "-SourceRoot is required (path to the private source checkout)."
@@ -134,9 +176,9 @@ if (-not (Test-Path -LiteralPath $SourceRoot)) {
     throw "SourceRoot does not exist: $SourceRoot"
 }
 
-$projectPath = Join-Path $SourceRoot "ITHome_For_WinUI\ITHomeWinUI\ITHomeWinUI.csproj"
+$projectPath = Join-Path $SourceRoot "src\ITHome.App\ITHome.App.csproj"
 if (-not (Test-Path -LiteralPath $projectPath)) {
-    throw "Project not found under SourceRoot: $projectPath"
+    throw "v3 project not found under SourceRoot: $projectPath"
 }
 
 $projectDir = Split-Path -Parent $projectPath
@@ -151,6 +193,7 @@ $ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/win
 $identity = $manifest.SelectSingleNode("/m:Package/m:Identity", $ns)
 if ($null -eq $identity) { throw "Manifest Identity node is missing." }
 
+$packageName = [string]$identity.Name
 $manifestVersion = [string]$identity.Version
 $publisher = [string]$identity.Publisher
 if ([string]::IsNullOrWhiteSpace($Version)) { $Version = $manifestVersion }
@@ -159,19 +202,22 @@ if ($Version -notmatch "^\d+\.\d+\.\d+\.\d+$") {
 }
 
 $runtimeIdentifier = "win-$($Platform.ToLowerInvariant())"
+$rustTarget = if ($Platform -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 $OutputDir = Resolve-FullPath $OutputDir
 
 $summary = [ordered]@{
-    SourceRoot = $SourceRoot
-    Platform   = $Platform
-    RuntimeId  = $runtimeIdentifier
-    Version    = $Version
-    Publisher  = $publisher
-    OutputDir  = $OutputDir
-    Portable   = ""
-    Setup      = ""
-    Msix       = ""
-    MsixSigned = $false
+    SourceRoot  = $SourceRoot
+    Platform    = $Platform
+    RuntimeId   = $runtimeIdentifier
+    RustTarget  = $rustTarget
+    Version     = $Version
+    PackageName = $packageName
+    Publisher   = $publisher
+    OutputDir   = $OutputDir
+    Portable    = ""
+    Setup       = ""
+    Msix        = ""
+    MsixSigned  = $false
 }
 $summary.GetEnumerator() | ForEach-Object { "{0,-12} {1}" -f $_.Key, $_.Value }
 
@@ -183,73 +229,101 @@ if (Test-Path -LiteralPath $OutputDir) {
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-$sourceAssets = Join-Path $projectDir "Assets"
 $artifactBase = "ITHomeWinUI-$Version-windows-$Platform"
+$rustBuiltInPortable = $false
 
 # ---------------------------------------------------------------------------
-# 绿色版：publish -> 补齐 -> 打包 zip
+# 绿色便携版 + 单文件安装版：Native AOT publish -> 校验 -> 剥离 PDB -> zip / setup
 # ---------------------------------------------------------------------------
 
 if (-not $SkipPortable) {
-    Write-Step "Publishing portable build ($Platform / $runtimeIdentifier)"
+    Write-Step "Publishing Native AOT portable build ($Platform / $runtimeIdentifier / $rustTarget)"
     $stageRoot = Join-Path $OutputDir "stage-portable"
     $portableDir = Join-Path $stageRoot "ITHomeWinUI"
+    $portableLog = Join-Path $OutputDir "publish-portable-$Platform.log"
     New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 
-    # DebugType=none / DebugSymbols=false：不生成 PDB。
-    # 本项目以「源码不公开」为前提分发二进制，携带 Portable PDB 会让 ILSpy/dnSpy
-    # 等工具几乎无损还原出原始类型名、局部变量名与行号，等同于变相开源。
-    dotnet publish $projectPath `
-        -c Release `
-        "-p:Platform=$Platform" `
-        "-p:RuntimeIdentifier=$runtimeIdentifier" `
-        "-p:Version=$Version" `
-        "-p:FileVersion=$Version" `
-        "-p:PublishReadyToRun=true" `
-        "-p:DebugType=none" `
-        "-p:DebugSymbols=false" `
-        -o $portableDir
-    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+    $publishArgs = @(
+        "publish", $projectPath,
+        "-c", "Release",
+        "-r", $runtimeIdentifier,
+        "-p:Platform=$Platform",
+        "-p:Version=$Version",
+        "-p:AssemblyVersion=$Version",
+        "-p:FileVersion=$Version",
+        "-p:PublishAot=true",
+        "-p:DebugType=none",
+        "-p:DebugSymbols=false",
+        "-o", $portableDir
+    )
+    Invoke-DotnetPublishChecked -Arguments $publishArgs -LogPath $portableLog -StageName "portable-$Platform"
+    Remove-Item -LiteralPath $portableLog -Force -ErrorAction SilentlyContinue
+    $rustBuiltInPortable = $true
 
-    Write-Step "Restoring Assets omitted by the publish pipeline"
-    $assetCount = Restore-PublishAssets -SourceAssets $sourceAssets -TargetRoot $portableDir
-    Write-Host "    assets present in package: $assetCount files"
-
-    Write-Step "Restoring generated exe manifest"
-    $manifestCandidates = Get-ChildItem -LiteralPath (Join-Path $projectDir "obj\$Platform\Release") `
-        -Recurse -Filter "app.manifest" -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match [regex]::Escape($runtimeIdentifier) }
-    if (-not $manifestCandidates) {
-        $manifestCandidates = Get-ChildItem -LiteralPath (Join-Path $projectDir "obj\$Platform\Release") `
-            -Recurse -Filter "app.manifest" -File -ErrorAction SilentlyContinue
-    }
-    if (-not $manifestCandidates) {
-        Write-Warning "Generated app.manifest not found; portable package may fail to self-bootstrap."
-    }
-    else {
-        $exeManifest = ($manifestCandidates | Sort-Object LastWriteTime -Descending)[0].FullName
-        Copy-Item -LiteralPath $exeManifest -Destination (Join-Path $portableDir "ITHomeWinUI.exe.manifest") -Force
-        Write-Host "    copied: $exeManifest"
+    Write-Step "Verifying v3 portable runtime files and Assets"
+    $requiredFiles = @(
+        "ITHomeWinUI.exe",
+        "ITHomeWinUI.exe.manifest",
+        "ithome_core.dll",
+        "Microsoft.Graphics.Canvas.dll",
+        "Microsoft.WindowsAppRuntime.Insights.Resource.dll"
+    )
+    foreach ($relFile in $requiredFiles) {
+        $full = Join-Path $portableDir $relFile
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+            throw "Portable build is missing required file: $relFile ($portableDir)"
+        }
     }
 
-    $exePath = Join-Path $portableDir "ITHomeWinUI.exe"
-    if (-not (Test-Path -LiteralPath $exePath)) {
-        throw "Portable build is missing ITHomeWinUI.exe: $portableDir"
+    $requiredAssetDirs = @(
+        "Assets\ArticleGrade",
+        "Assets\ArticleTemplate",
+        "Assets\ArticleTemplate\emotion",
+        "Assets\ArticleTemplate\grade",
+        "Assets\Avatar",
+        "Assets\Emotion",
+        "Assets\Fonts",
+        "Assets\Hls",
+        "Assets\Nav",
+        "Assets\News",
+        "Assets\Quan",
+        "Assets\VideoOverlay"
+    )
+    foreach ($relDir in $requiredAssetDirs) {
+        $fullDir = Join-Path $portableDir $relDir
+        $fileCount = @(Get-ChildItem -LiteralPath $fullDir -Recurse -File -ErrorAction SilentlyContinue).Count
+        if ($fileCount -eq 0) {
+            throw "Portable build is missing required asset directory or files: $relDir"
+        }
     }
 
-    # 兜底清扫：DebugType=none 只作用于本项目，依赖库自带的 PDB 仍会被复制过来。
-    # 打包前物理删除，确保产物中不存在任何调试符号。
-    Write-Step "Stripping debug symbols"
-    $pdbFiles = @(Get-ChildItem -LiteralPath $portableDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue)
+    # 断言 Release Rust DLL 哈希完全一致（杜绝静默回退到 Debug DLL）
+    $expectedRustDll = Join-Path $SourceRoot "rust-core\target\$rustTarget\release\ithome_core.dll"
+    if (-not (Test-Path -LiteralPath $expectedRustDll -PathType Leaf)) {
+        throw "Release Rust DLL not found at expected path: $expectedRustDll"
+    }
+    $actualRustHash = (Get-FileHash -LiteralPath (Join-Path $portableDir "ithome_core.dll") -Algorithm SHA256).Hash
+    $expectedRustHash = (Get-FileHash -LiteralPath $expectedRustDll -Algorithm SHA256).Hash
+    if ($actualRustHash -ne $expectedRustHash) {
+        throw "ithome_core.dll in portable package does not match Release Rust build."
+    }
+
+    # 断言 PE CETCompat 位已清零
+    Assert-PeCetCompatDisabled -ExePath (Join-Path $portableDir "ITHomeWinUI.exe")
+    Write-Host "    runtime files, 10 asset groups, Release Rust DLL & CETCompat=0 verified."
+
+    # SEC-02：兜底清扫并硬断言 0 调试符号
+    Write-Step "Stripping debug symbols (SEC-02)"
+    $pdbFiles = @(Get-ChildItem -LiteralPath $portableDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @('.pdb', '.pdbx', '.mdb') })
     if ($pdbFiles.Count -gt 0) {
         $pdbFiles | ForEach-Object { Write-Host "    removing: $($_.Name) ($([math]::Round($_.Length/1KB)) KB)" }
         $pdbFiles | Remove-Item -Force
     }
     else {
-        Write-Host "    no PDB files found"
+        Write-Host "    no debug symbol files found"
     }
 
-    # 断言：产物中不得残留任何调试符号，否则直接失败而不是发出一个带符号的包
     $remaining = @(Get-ChildItem -LiteralPath $portableDir -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -in @('.pdb', '.pdbx', '.mdb') })
     if ($remaining.Count -gt 0) {
@@ -273,6 +347,8 @@ if (-not $SkipPortable) {
             $iconFile = Join-Path $portableDir "Assets\appicon.ico"
             $iconDirective = if (Test-Path -LiteralPath $iconFile) { "SetupIconFile=$iconFile" } else { "" }
 
+            # AppId 与 DefaultDirName 严格延续 v2，保障 v2 Setup 用户原位无感升级；
+            # InstallDelete 在写入新版前清理旧版 v2 遗留的托管 *.dll / *.deps.json（不动 unins000.* 及用户数据）。
             $issContent = @"
 [Setup]
 AppId={{8E6B3A92-4C1F-4A9E-9D72-6A15E9C21B40}
@@ -298,6 +374,12 @@ $iconDirective
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescription: "附加任务:"
 
+[InstallDelete]
+Type: files; Name: "{app}\*.dll"
+Type: files; Name: "{app}\*.pdb"
+Type: files; Name: "{app}\*.deps.json"
+Type: files; Name: "{app}\*.runtimeconfig.json"
+
 [Files]
 Source: "$portableDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -321,6 +403,9 @@ Filename: "{app}\ITHomeWinUI.exe"; Description: "启动 IT之家"; Flags: nowait
             $summary.Setup = $setupPath
             Write-Host ("    {0} ({1:N1} MB)" -f (Split-Path -Leaf $setupPath), ((Get-Item $setupPath).Length / 1MB))
         }
+        elseif ($RequireSetup) {
+            throw "Inno Setup (ISCC.exe) is required (-RequireSetup) but was not found on this machine."
+        }
         else {
             Write-Warning "Inno Setup (ISCC.exe) not found on this machine; skipping *-setup.exe generation."
         }
@@ -330,40 +415,90 @@ Filename: "{app}\ITHomeWinUI.exe"; Description: "启动 IT之家"; Flags: nowait
 }
 
 # ---------------------------------------------------------------------------
-# MSIX：GenerateAppxPackageOnBuild -> 可选签名
+# MSIX：Native AOT dotnet publish + GenerateAppxPackageOnBuild -> 校验 -> 签名
 # ---------------------------------------------------------------------------
 
 if (-not $SkipMsix) {
-    Write-Step "Building MSIX package ($Platform)"
+    Write-Step "Building Native AOT MSIX package ($Platform)"
     $appPackages = Join-Path $projectDir "AppPackages"
+    $msixLog = Join-Path $OutputDir "publish-msix-$Platform.log"
     if (Test-Path -LiteralPath $appPackages) {
         Get-ChildItem -LiteralPath $appPackages -Recurse -Force -ErrorAction SilentlyContinue |
             ForEach-Object { $_.Attributes = "Normal" }
         Remove-Item -LiteralPath $appPackages -Recurse -Force
     }
 
-    # WindowsPackageType=None 与 GenerateAppxPackageOnBuild=true 被
-    # Microsoft.Windows.SDK.BuildTools.MSIX.Packaging.targets:404 明令禁止，
-    # 故此处必须覆盖为 MSIX。源码仓的 csproj 保持非打包自包含形态不变。
-    # DebugType=none / DebugSymbols=false 同绿色版：MSIX 也不得携带调试符号。
-    dotnet build $projectPath `
-        -c Release `
-        "-p:Platform=$Platform" `
-        "-p:RuntimeIdentifier=$runtimeIdentifier" `
-        "-p:Version=$Version" `
-        "-p:WindowsPackageType=MSIX" `
-        "-p:GenerateAppxPackageOnBuild=true" `
-        "-p:AppxPackageSigningEnabled=false" `
-        "-p:DebugType=none" `
+    $msixArgs = @(
+        "publish", $projectPath,
+        "-c", "Release",
+        "-r", $runtimeIdentifier,
+        "-p:Platform=$Platform",
+        "-p:Version=$Version",
+        "-p:AssemblyVersion=$Version",
+        "-p:FileVersion=$Version",
+        "-p:PublishAot=true",
+        "-p:WindowsPackageType=MSIX",
+        "-p:GenerateAppxPackageOnBuild=true",
+        "-p:AppxPackageSigningEnabled=false",
+        "-p:DebugType=none",
         "-p:DebugSymbols=false"
-    if ($LASTEXITCODE -ne 0) { throw "dotnet build (MSIX) failed with exit code $LASTEXITCODE" }
+    )
+    if ($rustBuiltInPortable) {
+        $msixArgs += "-p:SkipRustBuild=true"
+    }
+
+    Invoke-DotnetPublishChecked -Arguments $msixArgs -LogPath $msixLog -StageName "msix-$Platform"
+    Remove-Item -LiteralPath $msixLog -Force -ErrorAction SilentlyContinue
 
     $packages = @(Get-ChildItem -LiteralPath $appPackages -Recurse -Filter "*.msix" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -notmatch "\\Dependencies\\" -and $_.Name -like "ITHomeWinUI_*.msix" })
+        Where-Object {
+            $_.FullName -notmatch "\\Dependencies\\" -and
+            ($_.Name -like "ITHomeWinUI_*.msix" -or $_.Name -like "ITHome.App_*.msix")
+        })
     if ($packages.Count -eq 0) { throw "MSIX package was not generated under $appPackages" }
 
     $msixPath = Join-Path $OutputDir "$artifactBase.msix"
     Copy-Item -LiteralPath $packages[0].FullName -Destination $msixPath -Force
+
+    # 校验 MSIX 内部契约（SEC-02 0 PDB、Native AOT 0 System.*.dll、核心文件与 Identity/Application 对齐）
+    Write-Step "Verifying MSIX payload and manifest identity"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $msixArchive = [System.IO.Compression.ZipFile]::OpenRead($msixPath)
+    try {
+        $entries = @($msixArchive.Entries | ForEach-Object { $_.FullName })
+        $msixPdbs = @($entries | Where-Object { $_ -match '\.(pdb|pdbx|mdb)$' })
+        if ($msixPdbs.Count -gt 0) {
+            throw "SEC-02 violation: MSIX contains debug symbols: $($msixPdbs -join ', ')"
+        }
+        $managedSysDlls = @($entries | Where-Object { $_ -like 'System.*.dll' })
+        if ($managedSysDlls.Count -gt 0) {
+            throw "MSIX appears to contain managed System.*.dll instead of Native AOT binary ($($managedSysDlls.Count) files)."
+        }
+        foreach ($reqEntry in @("AppxManifest.xml", "resources.pri", "ITHomeWinUI.exe", "ithome_core.dll", "Microsoft.Graphics.Canvas.dll")) {
+            if ($entries -notcontains $reqEntry) {
+                throw "MSIX is missing required entry: $reqEntry"
+            }
+        }
+        $manifestEntry = $msixArchive.GetEntry("AppxManifest.xml")
+        $reader = New-Object System.IO.StreamReader($manifestEntry.Open())
+        $packagedManifestXml = [xml]$reader.ReadToEnd()
+        $reader.Close()
+
+        $pns = New-Object System.Xml.XmlNamespaceManager($packagedManifestXml.NameTable)
+        $pns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+        $pkgId = $packagedManifestXml.SelectSingleNode("/m:Package/m:Identity", $pns)
+        $pkgApp = $packagedManifestXml.SelectSingleNode("/m:Package/m:Applications/m:Application", $pns)
+        if ($pkgId.Name -ne $packageName -or $pkgId.Publisher -ne $publisher) {
+            throw "MSIX Identity mismatch: Name=$($pkgId.Name), Publisher=$($pkgId.Publisher)"
+        }
+        if ($pkgApp.Id -ne "App" -or $pkgApp.Executable -ne "ITHomeWinUI.exe") {
+            throw "MSIX Application mismatch: Id=$($pkgApp.Id), Executable=$($pkgApp.Executable)"
+        }
+        Write-Host "    MSIX verified: $($entries.Count) entries, 0 PDB, 0 System.*.dll, Identity=$($pkgId.Name) / $($pkgId.Version)."
+    }
+    finally {
+        $msixArchive.Dispose()
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($CertificatePath)) {
         Write-Step "Signing MSIX"
@@ -372,7 +507,6 @@ if (-not $SkipMsix) {
             throw "Certificate not found: $CertificatePath"
         }
 
-        # 优先使用环境变量下传的密码：命令行参数会出现在进程列表与 CI 日志中。
         if ([string]::IsNullOrWhiteSpace($CertificatePassword)) {
             $CertificatePassword = $env:SIGNING_CERT_PASSWORD
         }
@@ -404,9 +538,6 @@ if (-not $SkipMsix) {
             throw "Signer subject mismatch. Manifest Publisher='$publisher' but certificate Subject='$signerSubject'."
         }
 
-        # 自签证书未装入本机信任存储时，链校验必然以 UntrustedRoot 终止，这是
-        # 侧载分发的预期状态（用户需手动信任证书），不代表签名无效。因此只在此
-        # 之外视为失败：HashMismatch / NotSignatureValid 等意味着包被篡改或漏签。
         $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
         [void]$chain.Build($signature.SignerCertificate)
         $fatalStatuses = @($chain.ChainStatus | Where-Object { $_.Status -ne 'UntrustedRoot' })
@@ -432,9 +563,9 @@ if (-not $SkipMsix) {
 Write-Step "Release artifacts"
 Get-ChildItem -LiteralPath $OutputDir -File | ForEach-Object {
     [pscustomobject]@{
-        File      = $_.Name
-        SizeMB    = [math]::Round($_.Length / 1MB, 1)
-        SHA256    = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+        File   = $_.Name
+        SizeMB = [math]::Round($_.Length / 1MB, 1)
+        SHA256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
     }
 } | Format-Table -AutoSize
 

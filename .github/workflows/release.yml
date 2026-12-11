@@ -1,4 +1,4 @@
-name: 发布 / Windows 构建
+name: 发布 / Windows 构建 (v3)
 
 # 本仓库只负责调度、构建与发布；核心源码在运行时从私有仓库只读检出，
 # 不会提交到本仓库。详见 README「关于源码」。
@@ -18,14 +18,14 @@ on:
       platforms:
         description: "逗号分隔的平台"
         required: true
-        default: "x64"
+        default: "x64,ARM64"
         type: choice
         options:
           - "x64"
           - "ARM64"
           - "x64,ARM64"
       publish_release:
-        description: "创建 / 更新 GitHub Release（关闭则只产出 Actions 工件）"
+        description: "创建 / 更新 GitHub Release（关闭则试跑验证且不上传任何二进制工件）"
         required: true
         default: true
         type: boolean
@@ -54,16 +54,60 @@ permissions:
   contents: write
 
 env:
-  PRIVATE_SOURCE_REPOSITORY: "diave971/it-home-winui"
+  PRIVATE_SOURCE_REPOSITORY: "diave971/it-home-winui-next"
   PRIVATE_SOURCE_PATH: "private-src"
   DOTNET_NOLOGO: "true"
   DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  CARGO_TERM_COLOR: "always"
 
 jobs:
+  prepare:
+    name: 解析构建矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: 生成双原生架构矩阵
+        id: plan
+        shell: pwsh
+        env:
+          PLATFORMS_INPUT: ${{ inputs.platforms }}
+        run: |
+          $items = @()
+          foreach ($raw in ($env:PLATFORMS_INPUT -split ",")) {
+            $p = $raw.Trim()
+            if ($p -eq "x64") {
+              $items += @{
+                platform    = "x64"
+                runner      = "windows-latest"
+                rust_target = "x86_64-pc-windows-msvc"
+              }
+            }
+            elseif ($p -eq "ARM64") {
+              $items += @{
+                platform    = "ARM64"
+                runner      = "windows-11-arm"
+                rust_target = "aarch64-pc-windows-msvc"
+              }
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($p)) {
+              throw "不支持的平台参数: $p"
+            }
+          }
+          if ($items.Count -eq 0) { throw "未解析到任何有效构建平台" }
+          $json = ConvertTo-Json -InputObject $items -AsArray -Compress
+          Write-Host "构建矩阵: $json"
+          "matrix=$json" >> $env:GITHUB_OUTPUT
+
   build:
-    name: 构建发布产物
-    runs-on: windows-latest
+    name: 原生构建 (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: 检出发布仓库
         uses: actions/checkout@v4
@@ -75,8 +119,6 @@ jobs:
         run: |
           if ([string]::IsNullOrWhiteSpace($env:PRIVATE_SOURCE_TOKEN)) {
             Write-Host "::error::缺少仓库 Secret: PRIVATE_SOURCE_TOKEN"
-            Write-Host "请创建 fine-grained PAT（仅需对 $env:PRIVATE_SOURCE_REPOSITORY 的 Contents: Read 权限），"
-            Write-Host "并在 Settings → Secrets and variables → Actions 中保存为 PRIVATE_SOURCE_TOKEN。"
             exit 1
           }
           Write-Host "私有源码令牌已配置。"
@@ -99,44 +141,69 @@ jobs:
           $short = $sha.Substring(0, 8)
           "sha=$sha" >> $env:GITHUB_OUTPUT
           "short=$short" >> $env:GITHUB_OUTPUT
-          # 只回显 SHA 前缀，不回显提交说明：公开仓的运行日志任何人可见，
-          # 而私有源码仓的提交说明可能包含尚未公开的功能或修复描述。
+          # 仅回显短 SHA，不回显私有源码仓提交说明
           Write-Host "源码提交: $short"
 
-      - name: 安装 .NET SDK
+      - name: 安装 .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          # 源码仓 global.json 要求 10.0.301 且 rollForward=latestFeature。
-          # 显式安装 10.0.4xx 特性带，避免 runner 自带 SDK 版本不满足而还原失败。
           dotnet-version: "10.0.x"
           dotnet-quality: "ga"
+
+      - name: 安装 Rust 工具链 (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: 缓存 Rust 依赖与编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: private-src/rust-core
+          key: v3-${{ matrix.platform }}
+
+      - name: 确保 Inno Setup 6 就位
+        shell: pwsh
+        run: |
+          $found = @(
+            (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+          if ($found.Count -gt 0) {
+            Write-Host "已检测到 Inno Setup: $($found[0])"
+            exit 0
+          }
+
+          Write-Host "未检测到 ISCC.exe，尝试安装 Inno Setup 6..."
+          if (Get-Command "choco" -ErrorAction SilentlyContinue) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+          }
+          if (Get-Command "winget" -ErrorAction SilentlyContinue) {
+            winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+          }
+          throw "未能安装 Inno Setup 6 (ISCC.exe)"
 
       - name: 显示构建环境
         shell: pwsh
         run: |
           dotnet --version
-          dotnet --list-sdks
-          Write-Host "runner: $env:RUNNER_IMAGE_OS $env:RUNNER_IMAGE_VERSION"
+          rustc --version
+          cargo --version
+          Write-Host "runner: $env:RUNNER_IMAGE_OS $env:RUNNER_IMAGE_VERSION | arch=$env:PROCESSOR_ARCHITECTURE"
 
-      - name: 校验源码 SDK 约束可满足
+      - name: 运行 Rust 脱机单元测试门禁
         shell: pwsh
         run: |
-          $globalJson = Join-Path "$env:PRIVATE_SOURCE_PATH" "ITHome_For_WinUI/global.json"
-          if (-not (Test-Path $globalJson)) {
-            Write-Host "未找到 global.json，跳过 SDK 约束校验。"
-            exit 0
-          }
-          $required = (Get-Content $globalJson -Raw | ConvertFrom-Json).sdk.version
-          Write-Host "global.json 要求 SDK: $required"
-
-          Push-Location (Join-Path "$env:PRIVATE_SOURCE_PATH" "ITHome_For_WinUI")
+          Push-Location "$env:PRIVATE_SOURCE_PATH/rust-core"
           try {
-            $resolved = (dotnet --version).Trim()
+            cargo test --target "${{ matrix.rust_target }}" -q
+            if ($LASTEXITCODE -ne 0) { throw "cargo test 失败，退出码 $LASTEXITCODE" }
           }
           finally { Pop-Location }
-
-          if ($LASTEXITCODE -ne 0) { throw "dotnet --version 失败，global.json 约束无法满足" }
-          Write-Host "实际解析到 SDK: $resolved"
 
       - name: 准备签名证书
         id: cert
@@ -148,9 +215,6 @@ jobs:
           $hasCert = -not [string]::IsNullOrWhiteSpace($env:CERT_PFX_BASE64)
           if (-not $hasCert) {
             Write-Host "::warning::未配置 SIGNING_CERT_PFX_BASE64，MSIX 将无法签名。"
-            Write-Host "若需要签名产物，请配置以下两个 Secret："
-            Write-Host "  SIGNING_CERT_PFX_BASE64   —— PFX 文件的 Base64 编码"
-            Write-Host "  SIGNING_CERT_PFX_PASSWORD —— PFX 导出密码"
             "available=false" >> $env:GITHUB_OUTPUT
             exit 0
           }
@@ -165,30 +229,25 @@ jobs:
           Write-Host "证书主题: $($cert.Subject)"
           Write-Host "有效期至: $($cert.NotAfter)"
 
-          # 导出 .cer 供用户装入受信任根存储，随 Release 一并提供
           $cerPath = Join-Path $certDir "ITHomeWinUI-signing.cer"
           [System.IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 
           "available=true" >> $env:GITHUB_OUTPUT
           "pfx=$pfxPath" >> $env:GITHUB_OUTPUT
           "cer=$cerPath" >> $env:GITHUB_OUTPUT
-          "subject=$($cert.Subject)" >> $env:GITHUB_OUTPUT
 
-      - name: 构建产物
+      - name: 构建发布产物 (${{ matrix.platform }})
         shell: pwsh
         env:
           SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PFX_PASSWORD }}
-          PLATFORMS_INPUT: ${{ inputs.platforms }}
           VERSION_OVERRIDE: ${{ inputs.version_override }}
         run: |
-          $platforms = $env:PLATFORMS_INPUT.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
-
-          # 注意：不要用 $args —— 它是 PowerShell 自动变量。
           $pwshArgs = @(
             "-NoProfile", "-File", "scripts/Build-Release.ps1",
             "-SourceRoot", "$env:PRIVATE_SOURCE_PATH",
-            "-Platforms", ($platforms -join ","),
-            "-OutputDir", "release-output"
+            "-Platforms", "${{ matrix.platform }}",
+            "-OutputDir", "release-output",
+            "-RequireSetup"
           )
           if (-not [string]::IsNullOrWhiteSpace($env:VERSION_OVERRIDE)) {
             $pwshArgs += @("-Version", $env:VERSION_OVERRIDE)
@@ -198,8 +257,6 @@ jobs:
           $unsignedMsix = "${{ inputs.publish_unsigned_msix }}" -eq "true"
 
           if ($certAvailable) {
-            # 密码不通过命令行传递：命令行参数会出现在进程列表中，且回显到日志。
-            # 改由 SIGNING_CERT_PASSWORD 环境变量下传，脚本内部读取。
             $pwshArgs += @("-CertificatePath", "${{ steps.cert.outputs.pfx }}")
           }
           elseif (-not $unsignedMsix) {
@@ -207,13 +264,12 @@ jobs:
             $pwshArgs += "-SkipMsix"
           }
 
-          # 回显时剔除任何形如 -CertificatePassword <值> 的片段，避免凭据进日志
           $redacted = ($pwshArgs -join ' ') -replace '(?i)(-CertificatePassword\s+)\S+', '$1***'
           Write-Host "执行: pwsh $redacted"
           & pwsh @pwshArgs
           if ($LASTEXITCODE -ne 0) { throw "构建脚本失败，退出码 $LASTEXITCODE" }
 
-      - name: 校验绿色版包内容
+      - name: 校验绿色便携包必备内容与零调试符号
         shell: pwsh
         run: |
           $zips = @(Get-ChildItem "release-output" -Recurse -Filter "*-portable.zip" -File)
@@ -223,11 +279,18 @@ jobs:
           $required = @(
             "ITHomeWinUI/ITHomeWinUI.exe",
             "ITHomeWinUI/ITHomeWinUI.exe.manifest",
+            "ITHomeWinUI/ithome_core.dll",
+            "ITHomeWinUI/Microsoft.Graphics.Canvas.dll",
+            "ITHomeWinUI/Microsoft.WindowsAppRuntime.Insights.Resource.dll",
+            "ITHomeWinUI/Assets/ArticleGrade",
             "ITHomeWinUI/Assets/ArticleTemplate",
+            "ITHomeWinUI/Assets/Avatar",
             "ITHomeWinUI/Assets/Emotion",
-            "ITHomeWinUI/Assets/Nav",
-            "ITHomeWinUI/Assets/Quan",
+            "ITHomeWinUI/Assets/Fonts",
             "ITHomeWinUI/Assets/Hls",
+            "ITHomeWinUI/Assets/Nav",
+            "ITHomeWinUI/Assets/News",
+            "ITHomeWinUI/Assets/Quan",
             "ITHomeWinUI/Assets/VideoOverlay"
           )
 
@@ -235,103 +298,143 @@ jobs:
             Write-Host "校验 $($zip.Name)"
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
             try {
-              $names = $archive.Entries | ForEach-Object { $_.FullName }
+              $names = @($archive.Entries | ForEach-Object { $_.FullName })
             }
             finally { $archive.Dispose() }
 
+            $pdbs = @($names | Where-Object { $_ -match '\.(pdb|pdbx|mdb)$' })
+            if ($pdbs.Count -gt 0) {
+              throw "$($zip.Name) 违规包含调试符号: $($pdbs -join ', ')"
+            }
+
             $missing = @()
             foreach ($item in $required) {
-              $hit = if ($item -match "\.[a-z]+$") { $names -contains $item }
+              $hit = if ($item -match "\.[a-z0-9]+$") { $names -contains $item }
                      else { @($names | Where-Object { $_ -like "$item/*" }).Count -gt 0 }
               if (-not $hit) { $missing += $item }
             }
             if ($missing.Count -gt 0) {
               throw "$($zip.Name) 缺少必需内容: $($missing -join ', ')"
             }
-            Write-Host "  通过：$($names.Count) 个条目，必需内容齐全。"
+            Write-Host "  通过：$($names.Count) 个条目，必需内容齐全且 0 调试符号。"
           }
 
-      - name: 汇总产物
-        id: artifacts
+      - name: 准备发布暂存目录（仅 publish_release=true）
+        if: ${{ inputs.publish_release }}
         shell: pwsh
         run: |
-          $files = @(Get-ChildItem "release-output" -Recurse -File |
-            Where-Object { $_.Name -notlike "release-summary.json" -and $_.Extension -ne ".json" })
-          $names = ($files | ForEach-Object { $_.Name }) -join ", "
-          Write-Host "产物: $names"
-          "list=$names" >> $env:GITHUB_OUTPUT
-          "count=$($files.Count)" >> $env:GITHUB_OUTPUT
+          $stage = "release-stage-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-      # 安全说明：GitHub 不支持「公开仓的私有工件」——公开仓库中上传的
-      # artifacts 对任何已登录的 GitHub 用户均可下载。因此只在本次确实要
-      # 发版（publish_release=true）时才上传安装包；试跑（false）不留工件，
-      # 避免未发布的构建产物在维护者不知情时对外流通。
-      # 需要在发版前验证产物时，请改用本地构建（维护手册在私有源码仓）。
-      - name: 上传 Actions 工件
+          Get-ChildItem "release-output" -Recurse -File |
+            Where-Object { $_.Extension -in @(".zip", ".exe", ".msix") -or $_.Name -eq "release-summary.json" } |
+            ForEach-Object { Copy-Item $_.FullName $stage -Force }
+
+          if ("${{ steps.cert.outputs.available }}" -eq "true") {
+            Copy-Item "${{ steps.cert.outputs.cer }}" $stage -Force
+          }
+
+          [pscustomobject]@{
+            sha           = "${{ steps.source.outputs.sha }}"
+            short         = "${{ steps.source.outputs.short }}"
+            platform      = "${{ matrix.platform }}"
+            certAvailable = ("${{ steps.cert.outputs.available }}" -eq "true")
+          } | ConvertTo-Json | Set-Content (Join-Path $stage "build-meta-${{ matrix.platform }}.json") -Encoding UTF8
+
+      # SEC-03 硬门控：公开仓 Actions Artifacts 对所有已登录 GitHub 用户可读；
+      # 仅 publish_release=true 时才允许上传产物汇总发布，试跑阶段严禁上传任何二进制包。
+      - name: 上传单架构发布工件
         if: ${{ inputs.publish_release }}
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ inputs.source_ref }}-${{ github.run_number }}
-          path: |
-            release-output/**/*.zip
-            release-output/**/*-setup.exe
-            release-output/**/*.msix
-            release-output/**/SHA256SUMS.txt
+          name: release-${{ matrix.platform }}-${{ github.run_number }}
+          path: release-stage-${{ matrix.platform }}/*
           if-no-files-found: error
           retention-days: 3
 
-      - name: 断言：试跑不上传安装包
+      - name: 断言：试跑不上传任何安装包工件 (SEC-03)
         if: ${{ !inputs.publish_release }}
         shell: pwsh
         run: |
-          Write-Host "本次 publish_release=false（试跑），按要求不上传安装包工件。"
+          Write-Host "本次 publish_release=false（试跑），已就地完成全项校验且未上传任何安装包工件。"
           Get-ChildItem "release-output" -Recurse -File |
             Where-Object { $_.Extension -in @('.zip', '.exe', '.msix') } |
             ForEach-Object { Write-Host ("  已就地验证未上传: {0} ({1:N1} MB)" -f $_.Name, ($_.Length / 1MB)) }
 
-      - name: 组装 Release 附件
-        if: ${{ inputs.publish_release }}
+  publish:
+    name: 汇总校验和并发布 GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: 下载全部架构构建工件
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*-${{ github.run_number }}
+          path: downloaded-artifacts
+          merge-multiple: false
+
+      - name: 组装 Release 附件并生成统一 SHA256SUMS.txt
+        id: pack
         shell: pwsh
         run: |
           $stage = "release-assets"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          # 注意：PowerShell 不会展开 "**"，必须用 Get-ChildItem 递归收集。
-          Get-ChildItem "release-output" -Recurse -File |
-            Where-Object { $_.Extension -in @(".zip", ".exe", ".msix") -or $_.Name -eq "SHA256SUMS.txt" } |
-            ForEach-Object { Copy-Item $_.FullName $stage -Force }
+          $packages = @(Get-ChildItem "downloaded-artifacts" -Recurse -File |
+            Where-Object { $_.Extension -in @(".zip", ".exe", ".msix") } |
+            Sort-Object Name)
+          if ($packages.Count -eq 0) { throw "未找到任何待发布安装包附件" }
 
-          $certAvailable = "${{ steps.cert.outputs.available }}" -eq "true"
-          if ($certAvailable) {
-            Copy-Item "${{ steps.cert.outputs.cer }}" $stage -Force
+          $checksumLines = @()
+          foreach ($pkg in $packages) {
+            Copy-Item $pkg.FullName $stage -Force
+            $hash = (Get-FileHash -LiteralPath $pkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($pkg.Name)"
           }
+
+          $checksumPath = Join-Path $stage "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($checksumPath, ($checksumLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          $cer = Get-ChildItem "downloaded-artifacts" -Recurse -Filter "ITHomeWinUI-signing.cer" -File | Select-Object -First 1
+          $certAvailable = $false
+          if ($cer) {
+            Copy-Item $cer.FullName $stage -Force
+            $certAvailable = $true
+          }
+
+          $summaryFile = Get-ChildItem "downloaded-artifacts" -Recurse -Filter "release-summary.json" -File | Select-Object -First 1
+          if (-not $summaryFile) { throw "未找到 release-summary.json" }
+          $version = (Get-Content $summaryFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($version)) { throw "无法解析版本号" }
+
+          $metaFile = Get-ChildItem "downloaded-artifacts" -Recurse -Filter "build-meta-*.json" -File | Select-Object -First 1
+          $shortSha = if ($metaFile) { (Get-Content $metaFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).short } else { "" }
 
           Get-ChildItem $stage | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
 
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "short=$shortSha" >> $env:GITHUB_OUTPUT
+          "cert_available=$($certAvailable.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
       - name: 生成发布说明
-        if: ${{ inputs.publish_release }}
         shell: pwsh
         env:
           RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
         run: |
-          # 平台数量可变，不能硬编码 x64 路径。
-          $summaryFile = Get-ChildItem "release-output" -Recurse -Filter "release-summary.json" -File |
-            Select-Object -First 1
-          if (-not $summaryFile) { throw "未找到 release-summary.json" }
-          $version = (Get-Content $summaryFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).version
-          if ([string]::IsNullOrWhiteSpace($version)) { throw "无法读取版本号" }
-
-          $certAvailable = "${{ steps.cert.outputs.available }}" -eq "true"
+          $version = "${{ steps.pack.outputs.version }}"
+          $shortSha = "${{ steps.pack.outputs.short }}"
+          $certAvailable = "${{ steps.pack.outputs.cert_available }}" -eq "true"
           $hasSetup = @(Get-ChildItem "release-assets" -Filter "*-setup.exe" -File).Count -gt 0
           $hasMsix = @(Get-ChildItem "release-assets" -Filter "*.msix" -File).Count -gt 0
 
           $lines = @()
           $lines += "## IT之家 WinUI 3 客户端 $version"
           $lines += ""
-          $lines += "基于 Windows App SDK / WinUI 3 的第三方 IT之家 Windows 桌面客户端。"
+          $lines += "基于 Windows App SDK / WinUI 3（.NET 10 Native AOT + Rust Core）的第三方 IT之家 Windows 桌面客户端。"
           $lines += ""
 
-          # 用户输入经环境变量传入，避免多行内容破坏脚本结构。
           $notes = if ($env:RELEASE_NOTES_INPUT) { $env:RELEASE_NOTES_INPUT.Trim() } else { "" }
           if ($notes) {
             $lines += "### 本次更新"
@@ -342,6 +445,11 @@ jobs:
             $lines += ""
           }
 
+          $lines += "### 从 v2 升级说明"
+          $lines += ""
+          $lines += "- 支持从 v2 单文件安装版、绿色便携版与 MSIX 应用包直接覆盖升级（MSIX 沿用同一签名证书，无需重新导入证书）。"
+          $lines += "- 首次启动自动只读迁移 v2 的登录态、设置、浏览历史、本地收藏、屏蔽词与圈子草稿，原 v2 数据目录不受修改。"
+          $lines += ""
           $lines += "### 下载选择"
           $lines += ""
           $lines += "| 安装方式 | 文件 | 说明 |"
@@ -383,34 +491,28 @@ jobs:
           $lines += "### 系统要求"
           $lines += ""
           $lines += "- Windows 10 版本 1809（17763）或更高，x64 / ARM64"
-          $lines += "- 无需额外安装运行时（自包含发布）"
+          $lines += "- 无需额外安装运行时（自包含 Native AOT 发布）"
           $lines += "- 若文章页空白，请安装 WebView2 运行时"
           $lines += ""
           $lines += "应用未做商业代码签名，首次运行可能出现 SmartScreen 提示，选择「更多信息」→「仍要运行」。"
           $lines += ""
           $lines += "---"
           $lines += ""
-          $lines += "构建自提交 ``${{ steps.source.outputs.short }}``。"
+          if (-not [string]::IsNullOrWhiteSpace($shortSha)) {
+            $lines += "构建自提交 ``$shortSha``。"
+          }
           $lines += "遇到问题请[提交 issue](https://github.com/diave971/IThome-For-WinUI/issues/new/choose)。"
 
-          $lines | Set-Content "release-notes.md" -Encoding UTF8
-          "version=$version" >> $env:GITHUB_OUTPUT
-        id: notes
+          [System.IO.File]::WriteAllText("release-notes.md", ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: 发布 Release
-        if: ${{ inputs.publish_release }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = "${{ steps.notes.outputs.version }}"
+          $version = "${{ steps.pack.outputs.version }}"
           $tag = "v$version"
 
-          # GitHub Actions 会在脚本前注入 $ErrorActionPreference='stop'。
-          # PowerShell 7.4+ 另有 $PSNativeCommandUseErrorActionPreference 控制
-          # 「原生命令非零退出是否视为终止错误」，其默认值随版本/环境而异。
-          # 下面显式关闭，确保 `gh release view`（tag 不存在时退出码 1）只写
-          # $LASTEXITCODE 而不中断脚本——否则首次发版必然失败。
           $PSNativeCommandUseErrorActionPreference = $false
 
           $createArgs = @(
@@ -423,7 +525,6 @@ jobs:
 
           $assets = @(Get-ChildItem "release-assets" -File | ForEach-Object { $_.FullName })
 
-          # 已存在同 tag 则更新说明与附件，避免重复发版时失败
           $exists = $false
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { $exists = $true }
