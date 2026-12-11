@@ -37,34 +37,33 @@ function Resolve-FullPath {
     return [System.IO.Path]::GetFullPath((Join-Path $Base $Path))
 }
 
-# 按宿主机架构优先定位 signtool.exe（兼容 x64 与原生 ARM64 runner），避免依赖 PATH。
+# 按宿主机架构定位可执行的 signtool.exe（x64 宿主机仅允许 x64；ARM64 宿主机优先 arm64、回退 x64）
 function Find-SignTool {
     $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
-    $archOrder = if ($hostArch -eq "arm64") { @("arm64", "x64") } else { @("x64", "arm64") }
-    $candidates = @()
+    $archOrder = if ($hostArch -eq "arm64") { @("arm64", "x64") } else { @("x64") }
 
     $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages\microsoft.windows.sdk.buildtools"
-    if (Test-Path -LiteralPath $nugetRoot) {
-        foreach ($arch in $archOrder) {
+    $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
+
+    foreach ($arch in $archOrder) {
+        $candidates = @()
+        if (Test-Path -LiteralPath $nugetRoot) {
             $candidates += Get-ChildItem -LiteralPath $nugetRoot -Directory -ErrorAction SilentlyContinue |
                 ForEach-Object { Join-Path $_.FullName "bin" } |
                 Where-Object { Test-Path -LiteralPath $_ } |
                 ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue } |
                 ForEach-Object { Join-Path $_.FullName "$arch\signtool.exe" }
         }
-    }
-
-    $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
-    if (Test-Path -LiteralPath $kitsRoot) {
-        foreach ($arch in $archOrder) {
+        if (Test-Path -LiteralPath $kitsRoot) {
             $candidates += Get-ChildItem -LiteralPath $kitsRoot -Directory -ErrorAction SilentlyContinue |
                 ForEach-Object { Join-Path $_.FullName "$arch\signtool.exe" }
         }
+
+        $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object -Unique)
+        if ($found.Count -gt 0) { return $found[-1] }
     }
 
-    $found = @($candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
-    if ($found.Count -eq 0) { return $null }
-    return $found[-1]
+    return $null
 }
 
 # 从 PATH 或标准安装目录定位 Inno Setup 编译器 ISCC.exe
