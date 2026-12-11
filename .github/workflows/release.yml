@@ -508,14 +508,17 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $version = "${{ steps.pack.outputs.version }}"
           $tag = "v$version"
+          $repo = "${{ github.repository }}"
 
           $PSNativeCommandUseErrorActionPreference = $false
 
           $createArgs = @(
             "release", "create", $tag,
+            "--repo", $repo,
             "--title", "IT之家 WinUI 3 客户端 $version",
             "--notes-file", "release-notes.md",
             "--target", "${{ github.sha }}"
@@ -525,16 +528,16 @@ jobs:
           $assets = @(Get-ChildItem "release-assets" -File | ForEach-Object { $_.FullName })
 
           $exists = $false
-          gh release view $tag 2>$null | Out-Null
+          gh release view $tag --repo $repo 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { $exists = $true }
 
           if ($exists) {
             Write-Host "Release $tag 已存在，更新说明与附件。"
-            gh release upload $tag @assets --clobber
+            gh release upload $tag @assets --repo $repo --clobber
             if ($LASTEXITCODE -ne 0) { throw "更新 Release 附件失败，退出码 $LASTEXITCODE" }
-            gh release edit $tag --notes-file "release-notes.md" --title "IT之家 WinUI 3 客户端 $version"
+            gh release edit $tag --repo $repo --notes-file "release-notes.md" --title "IT之家 WinUI 3 客户端 $version"
             if ($LASTEXITCODE -ne 0) { throw "更新 Release 说明失败，退出码 $LASTEXITCODE" }
-            if ("${{ inputs.prerelease }}" -eq "true") { gh release edit $tag --prerelease }
+            if ("${{ inputs.prerelease }}" -eq "true") { gh release edit $tag --repo $repo --prerelease }
           }
           else {
             Write-Host "创建新 Release: $tag"
@@ -543,4 +546,4 @@ jobs:
           }
 
           Write-Host ""
-          Write-Host "发布完成: https://github.com/${{ github.repository }}/releases/tag/$tag" -ForegroundColor Green
+          Write-Host "发布完成: https://github.com/$repo/releases/tag/$tag" -ForegroundColor Green
