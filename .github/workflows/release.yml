@@ -289,8 +289,7 @@ jobs:
             "ITHomeWinUI/Assets/Hls",
             "ITHomeWinUI/Assets/Nav",
             "ITHomeWinUI/Assets/News",
-            "ITHomeWinUI/Assets/Quan",
-            "ITHomeWinUI/Assets/VideoOverlay"
+            "ITHomeWinUI/Assets/Quan"
           )
 
           foreach ($zip in $zips) {
