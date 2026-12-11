@@ -95,7 +95,7 @@ jobs:
             }
           }
           if ($items.Count -eq 0) { throw "未解析到任何有效构建平台" }
-          $json = ConvertTo-Json -InputObject $items -AsArray -Compress
+          $json = @{ include = @($items) } | ConvertTo-Json -Depth 4 -Compress
           Write-Host "构建矩阵: $json"
           "matrix=$json" >> $env:GITHUB_OUTPUT
 
@@ -106,8 +106,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: 检出发布仓库
         uses: actions/checkout@v4
