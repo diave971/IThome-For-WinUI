@@ -457,7 +457,7 @@ jobs:
           }
           $lines += "| 绿色便携版（推荐） | ``*-portable.zip`` | 解压到任意可写目录后直接运行 ``ITHomeWinUI.exe``，无需安装任何依赖，同样支持应用内一键自更新与异常回滚 |"
           if ($hasMsix) {
-            $lines += "| MSIX 安装版 | ``*.msix`` | 首次安装需先信任随附的 ``ITHomeWinUI-signing.cer`` 证书，之后支持应用内一键更新 |"
+            $lines += "| MSIX 安装版 | ``*.msix`` | 首次安装需先信任随附的 ``ITHomeWinUI-signing.cer`` 证书，支持 Windows 11 桌面小组件与应用内一键更新 |"
           }
           $lines += ""
           $lines += "请按系统架构选择 x64 或 ARM64。"
@@ -469,6 +469,7 @@ jobs:
             $lines += "1. 下载 ``ITHomeWinUI-signing.cer``，双击 → 「安装证书」"
             $lines += "2. 存储位置选 **本地计算机** → 放入 **受信任的根证书颁发机构**"
             $lines += "3. 双击 ``.msix`` 完成安装"
+            $lines += "4. **使用 Windows 11 桌面小组件**：由于侧载 MSIX 非 Microsoft Store 分发，需在 **设置 → 系统 → 开发者选项**（或 **隐私和安全性 → 开发者选项**）开启 **开发人员模式**，再按 ``Win + W`` 点击右上角 ``+`` 添加（覆盖升级后若未立即出现，结束小组件进程或注销重登即可）"
             $lines += ""
             $lines += "> 跳过第 2 步会导致安装因证书链错误失败。若不便修改系统信任设置，请直接使用**单文件安装版（``*-setup.exe``）**或**绿色便携版（``*-portable.zip``）**。"
             $lines += ""
@@ -488,7 +489,7 @@ jobs:
           $lines += ""
           $lines += "### 系统要求"
           $lines += ""
-          $lines += "- Windows 10 版本 1809（17763）或更高，x64 / ARM64"
+          $lines += "- Windows 10 版本 1809（17763）或更高，x64 / ARM64（桌面小组件需 Windows 11 + MSIX 安装版，并开启系统「开发人员模式」）"
           $lines += "- 无需额外安装运行时（自包含 Native AOT 发布）"
           $lines += "- 若文章页空白，请安装 WebView2 运行时"
           $lines += ""
