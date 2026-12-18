@@ -287,7 +287,6 @@ jobs:
             "ITHomeWinUI/Assets/Emotion",
             "ITHomeWinUI/Assets/Fonts",
             "ITHomeWinUI/Assets/Hls",
-            "ITHomeWinUI/Assets/Nav",
             "ITHomeWinUI/Assets/News",
             "ITHomeWinUI/Assets/Quan"
           )
