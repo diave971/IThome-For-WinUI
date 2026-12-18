@@ -26,6 +26,31 @@
 
 因为自己平时每天都有在电脑上看资讯刷评论的习惯，所以用 WinUI 3 重新开发了这个客户端。界面采用贴合 Windows 11 的现代流畅设计风格，支持大屏自适应三栏布局，并针对桌面端优化了图文排版与交互细节，带来更轻快、舒适的阅读体验。
 
+---
+
+## 🙏 赞助
+
+<table>
+<tr>
+<td width="25%" align="center" valign="middle">
+  <a href="https://beichenapi.com/register?aff=UP6NAVHTTQX4">
+    <img src="assets/sponsor-beichen-logo.png" alt="北辰 API — 稳定、开放、高性价比的大模型 API 中转服务" width="100">
+    <br><br>
+    <strong>北辰 API</strong>
+  </a>
+</td>
+<td width="75%" valign="middle">
+
+感谢 [**北辰 API**](https://beichenapi.com/register?aff=UP6NAVHTTQX4) 友情赞助！北辰 API 是面向开发者与团队提供稳定、开放、高性价比的多模型 API 聚合服务，支持 Claude、ChatGPT、Grok、Gemini、智谱 GLM、Kimi、DeepSeek 等主流模型，适合在 Codex、Gemini CLI、Claude Code 及其他开发工具中统一配置使用。
+
+🎁 **通过[专属邀请链接](https://beichenapi.com/register?aff=UP6NAVHTTQX4)注册，邀请好友可享 10% 返现，同时支持本项目免费持续维护。**
+
+</td>
+</tr>
+</table>
+
+---
+
 ## 资讯阅读
 
 首页聚合官方各频道资讯，支持切换频道、一键快速刷新与无限滚动加载。文章正文使用本地 WebView2 渲染，深色模式单独调过样式，代码块和图文排版尽量贴近原网页。
@@ -173,8 +198,7 @@
 ## 声明与致谢
 
 1. **主体与版权**：本项目为非官方第三方客户端，与 IT之家（青岛软媒网络科技有限公司）无任何关联。「IT之家」商标、徽标及全部资讯内容的知识产权均归青岛软媒或原作者所有。
-2. **定位与非商用**：本项目所有网络通信均基于公开网络协议进行，仅作为面向 Windows 桌面的本地数据显示与排版工具；构建产物供个人免费学习与日常阅读，请勿用于任何商业营利。
-3. **权利人通道**：若相关权利人认为本项目涉及侵权，请通过反馈渠道联系，维护者核实后将第一时间积极配合修改或下线相应功能。
-4. **开源致谢**：本项目基于 Windows App SDK、CommunityToolkit、FluentIcons、HtmlAgilityPack 等开源项目构建，感谢开源社区的无私贡献。
-5. **灵感致谢**：[Richasy](https://github.com/Richasy) 的 Windows 应用作品 （[哔哩助理](https://github.com/Richasy/Bili.Copilot)、[小幻影视](https://github.com/Richasy/Rodel.Player.Public)）在界面组织、文档结构与工程实践上为本项目提供了大量灵感与参考，特此致谢。
-6. **与我联系**：diave971@outlook.com
+2. **权利人通道**：若相关权利人认为本项目涉及侵权，请通过反馈渠道联系，维护者核实后将第一时间积极配合修改或下线相应功能。
+3. **开源致谢**：本项目基于 Windows App SDK、CommunityToolkit、FluentIcons、HtmlAgilityPack 等开源项目构建，感谢开源社区的无私贡献。
+4. **灵感致谢**：[Richasy](https://github.com/Richasy) 的 Windows 应用作品 （[哔哩助理](https://github.com/Richasy/Bili.Copilot)、[小幻影视](https://github.com/Richasy/Rodel.Player.Public)）在界面组织、文档结构与工程实践上为本项目提供了大量灵感与参考，特此致谢。
+5. **与我联系**：diave971@outlook.com
