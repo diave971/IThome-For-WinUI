@@ -283,6 +283,7 @@ if (-not $SkipPortable) {
         "Assets\Emotion",
         "Assets\Fonts",
         "Assets\Hls",
+        "Assets\LivePhoto",
         "Assets\News",
         "Assets\Quan"
     )
@@ -307,7 +308,7 @@ if (-not $SkipPortable) {
 
     # 断言 PE CETCompat 位已清零
     Assert-PeCetCompatDisabled -ExePath (Join-Path $portableDir "ITHomeWinUI.exe")
-    Write-Host "    runtime files, 8 asset groups, Release Rust DLL & CETCompat=0 verified."
+    Write-Host "    runtime files, 9 asset groups, Release Rust DLL & CETCompat=0 verified."
 
     # SEC-02：兜底清扫并硬断言 0 调试符号
     Write-Step "Stripping debug symbols (SEC-02)"
